@@ -28,6 +28,7 @@ pub struct Progress {
 }
 #[derive(Default)]
 pub struct Observations {
+    round_targets: std::sync::Arc<[Target]>,
     generation: u64,
     reset_at: u64,
     rows: HashMap<String, TargetState>,
@@ -36,12 +37,25 @@ pub struct Observations {
 }
 impl Observations {
     pub fn reset(&mut self, targets: &[Target], generation: u64) {
+        self.round_targets = targets.into();
         self.generation = generation;
         self.reset_at = now_ms();
         self.progress = None;
         self.seen.clear();
         self.rows
             .retain(|key, _| targets.iter().any(|t| t.key().to_string() == *key));
+    }
+    // Newly added targets wait for the next round. Removed targets cannot
+    // consume a late response, even when re-added with the same key.
+    pub fn retain_targets(&mut self, targets: &[Target]) {
+        let keys: HashSet<_> = targets.iter().map(|t| t.key().to_string()).collect();
+        self.round_targets = self
+            .round_targets
+            .iter()
+            .filter(|t| keys.contains(&t.key().to_string()))
+            .cloned()
+            .collect();
+        self.rows.retain(|key, _| keys.contains(key));
     }
     pub fn row(&self, target: &Target) -> TargetState {
         let mut row = self
@@ -68,7 +82,10 @@ impl Observations {
             }
         })
     }
-    pub fn apply(&mut self, event: FetchEvent, targets: &[Target]) -> Vec<TargetState> {
+    pub fn apply_round(&mut self, event: FetchEvent) -> Vec<TargetState> {
+        self.apply(event, &self.round_targets.clone())
+    }
+    fn apply(&mut self, event: FetchEvent, targets: &[Target]) -> Vec<TargetState> {
         match event {
             FetchEvent::Started {
                 generation,
@@ -203,7 +220,12 @@ impl Observations {
         }
         let mut missing = vec![];
         for state in snapshot {
-            if self.seen.contains(&state.target.key().to_string()) {
+            if !self
+                .round_targets
+                .iter()
+                .any(|t| t.key() == state.target.key())
+                || self.seen.contains(&state.target.key().to_string())
+            {
                 continue;
             }
             let availability = if state.availability.is_unknown() {
@@ -226,12 +248,11 @@ impl Observations {
         missing
     }
     pub fn accepts_cycle(&self, snapshot: &[TargetState]) -> bool {
-        self.progress.is_some()
-            && snapshot
-                .iter()
-                .filter_map(|s| s.last_checked_ms)
-                .max()
-                .is_some_and(|at| at > self.reset_at)
+        snapshot
+            .iter()
+            .filter_map(|s| s.last_checked_ms)
+            .max()
+            .is_some_and(|at| at > self.reset_at)
     }
 }
 fn matches_scope(scope: &Scope, target: &Target) -> bool {

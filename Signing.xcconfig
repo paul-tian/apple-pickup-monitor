@@ -1,0 +1,3 @@
+// Fresh checkouts can build without a signing account.
+CODE_SIGN_IDENTITY = -
+#include? "Signing.local.xcconfig"

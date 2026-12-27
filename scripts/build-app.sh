@@ -39,6 +39,9 @@ if [[ -n "${BUILD_NUMBER:-}" ]]; then XCODE_SETTINGS+=("CURRENT_PROJECT_VERSION=
 # Keychain recognition whenever the helper is rebuilt.
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
   XCODE_SETTINGS+=("CODE_SIGN_IDENTITY=$SIGNING_IDENTITY")
+  if [[ "$SIGNING_IDENTITY" == "Developer ID Application"* ]]; then
+    XCODE_SETTINGS+=(CODE_SIGN_STYLE=Manual "OTHER_CODE_SIGN_FLAGS=--timestamp")
+  fi
 fi
 /usr/bin/xcodebuild \
   -project "$PROJECT_ROOT/ApplePickupMonitor.xcodeproj" \

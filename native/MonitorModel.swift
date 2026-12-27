@@ -14,7 +14,17 @@ final class MonitorModel: ObservableObject {
     @Published var isRecovering = true
     @Published var isBusy = false
     @Published var errorMessage: String?
-    @Published var successMessage: String?
+    private var dismissSuccess: Task<Void, Never>?
+    @Published var successMessage: String? {
+        didSet {
+            dismissSuccess?.cancel()
+            guard successMessage != nil else { return }
+            dismissSuccess = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                self?.successMessage = nil
+            }
+        }
+    }
     @Published var engineStatus = "Starting monitoring engine…"
     @Published private(set) var resumingMonitoring = false
 
@@ -24,7 +34,7 @@ final class MonitorModel: ObservableObject {
     private var shuttingDown = false
     private var desiredRunning = false
     private var pollFailures = 0
-    private var backendResumeAt: Date?
+    @Published private(set) var backendResumeAt: Date?
     private var catalogGeneration = 0
     private var languageSyncing = false
     let dataDirectory: URL
@@ -137,10 +147,10 @@ final class MonitorModel: ObservableObject {
         do {
             let snapshot: MonitorState = try await request("/api/state", timeout: 5)
             let refreshFinished = state.catalogRefreshing && !snapshot.catalogRefreshing
-            state = snapshot
+            if state != snapshot { state = snapshot }
             pollFailures = 0
             if !isBusy && !resumingMonitoring { desiredRunning = snapshot.running }
-            if snapshot.targets.isEmpty { desiredRunning = false; resumingMonitoring = false }
+            if snapshot.targets.isEmpty && (desiredRunning || resumingMonitoring) { desiredRunning = false; resumingMonitoring = false }
             if refreshFinished { try await loadCatalog(locale: selectedRegion) }
         } catch EngineTransportError.remote(_, let message) {
             errorMessage = message
@@ -160,7 +170,8 @@ final class MonitorModel: ObservableObject {
             backendResumeAt = nil
             await refresh()
         } catch EngineTransportError.remote(429, _) {
-            backendResumeAt = Date().addingTimeInterval(3)
+            await refresh()
+            backendResumeAt = max(Date().addingTimeInterval(1), Date(timeIntervalSince1970: (state.nextAllowedStartAt ?? 0) / 1000))
         } catch EngineTransportError.remote(_, let message) {
             resumingMonitoring = false
             desiredRunning = false
@@ -198,6 +209,7 @@ final class MonitorModel: ObservableObject {
             await refresh()
         } catch EngineTransportError.remote(429, _) where running {
             resumingMonitoring = true
+            await refresh()
             backendResumeAt = Date(timeIntervalSince1970: (state.nextAllowedStartAt ?? 0) / 1000)
         } catch EngineTransportError.remote(_, let message) {
             desiredRunning = state.running
@@ -226,7 +238,7 @@ final class MonitorModel: ObservableObject {
         guard !isBusy else { return }
         isBusy = true; defer { isBusy = false }
         errorMessage = nil
-        for key in keys { if !(await mutate("/api/targets/remove", body: ["key": key])) { break } }
+        if !keys.isEmpty { await mutate("/api/targets/remove", body: ["keys": keys]) }
     }
 
     func saveSettings(intervalSeconds: Int, pushoverEnabled: Bool, barkEnabled: Bool,
@@ -238,6 +250,22 @@ final class MonitorModel: ObservableObject {
         for (key, value) in [("pushoverToken", pushoverToken), ("pushoverUser", pushoverUser), ("barkUrl", barkURL)] {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { credentials[key] = trimmed }
+        }
+        if !(30...3600).contains(intervalSeconds) {
+            errorMessage = "Choose a polling interval between 30 and 3600 seconds."
+            return false
+        }
+        if state.settings.credentialsUnread == true {
+            guard await mutate("/api/credentials", method: "PUT", body: [:], timeout: 90) else { return false }
+        }
+        if pushoverEnabled && !state.settings.pushoverConfigured &&
+            (credentials["pushoverToken"] == nil || credentials["pushoverUser"] == nil) {
+            errorMessage = "Save both Pushover keys before enabling Pushover."
+            return false
+        }
+        if barkEnabled && !state.settings.barkConfigured && credentials["barkUrl"] == nil {
+            errorMessage = "Save a Bark URL before enabling Bark."
+            return false
         }
         if !credentials.isEmpty {
             guard await mutate("/api/credentials", method: "PUT", body: credentials, timeout: 90) else { return false }

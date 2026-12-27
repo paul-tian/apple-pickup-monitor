@@ -184,7 +184,7 @@ try:
   q=json.loads(line);path=q['path'];body=q.get('body',{});status=200
   if path in ['/api/credentials','/api/settings','/api/notifications/test']:
    with (root/'notification-requests.jsonl').open('a') as log:log.write(json.dumps(q)+'\n')
-  if path in ['/api/monitor','/api/monitor/refresh']:
+  if path in ['/api/monitor','/api/monitor/refresh','/api/targets/remove']:
    with (root/'monitor-requests.jsonl').open('a') as log:log.write(json.dumps(q)+'\n')
   if path=='/api/state':
    if (root/'crash').exists():
@@ -242,6 +242,14 @@ finally:
             guard !instance.state.running else { throw LifecycleFailure.failed("fresh launch started monitoring unexpectedly") }
             try await testNotificationDrafts(instance, root: root)
             try await testManualRefresh(instance, root: root)
+            await instance.removeTargets(keys: ["one", "two"])
+            let commands = try String(contentsOf: root.appendingPathComponent("monitor-requests.jsonl"), encoding: .utf8).split(separator: "\n")
+            let removals = try commands.compactMap { line -> [String]? in
+                let q = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                guard q?["path"] as? String == "/api/targets/remove" else { return nil }
+                return (q?["body"] as? [String: [String]])?["keys"]
+            }
+            guard removals == [["one","two"]] else { throw LifecycleFailure.failed("expected one batch removal") }
             await instance.setRunning(true)
             try await waitFor("monitoring did not start") { instance.state.running }
             try Data().write(to: root.appendingPathComponent("crash"))

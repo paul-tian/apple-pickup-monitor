@@ -1,5 +1,5 @@
 //! Region-scoped product snapshots, loaded only when that region is requested.
-use std::{collections::HashMap, io::Read, path::PathBuf};
+use std::{collections::HashMap, io::Read, path::PathBuf, sync::Arc};
 
 use apw_core::{
     catalog::Catalog,
@@ -11,7 +11,7 @@ const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct CatalogSnapshot {
-    pub products: Vec<Product>,
+    pub products: Arc<Vec<Product>>,
     pub warning: Option<String>,
 }
 
@@ -41,7 +41,7 @@ impl ProductCatalogs {
             return Ok(snapshot.clone());
         }
         let mut snapshot = CatalogSnapshot {
-            products: upstream.products(locale).map_err(|e| e.to_string())?,
+            products: Arc::new(upstream.products(locale).map_err(|e| e.to_string())?),
             warning: None,
         };
         let path = self.path(locale);
@@ -56,7 +56,7 @@ impl ProductCatalogs {
                     .and_then(|_| serde_json::from_slice::<Vec<Product>>(&bytes).ok())
                     .filter(|products| !products.is_empty());
                 match cached {
-                    Some(products) => snapshot.products = products,
+                    Some(products) => snapshot.products = Arc::new(products),
                     None => {
                         snapshot.warning = Some(format!(
                             "The cached product catalogue for {locale} could not be read. Using the bundled catalogue."
@@ -85,8 +85,9 @@ impl ProductCatalogs {
         let current = self.get(locale, upstream).await?;
         let mut merged: Vec<Product> = current
             .products
-            .into_iter()
+            .iter()
             .filter(|p| p.category != category)
+            .cloned()
             .collect();
         let replacement: Vec<Product> = fresh
             .into_iter()
@@ -100,6 +101,9 @@ impl ProductCatalogs {
         }
         merged.extend(replacement);
         let bytes = serde_json::to_vec(&merged).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_CACHE_BYTES {
+            return Err("The updated product catalogue is too large.".into());
+        }
         std::fs::create_dir_all(&self.directory).map_err(|e| e.to_string())?;
         let path = self.path(locale);
         let temp = path.with_extension("tmp");
@@ -108,7 +112,7 @@ impl ProductCatalogs {
         self.regions.write().await.insert(
             locale.into(),
             CatalogSnapshot {
-                products: merged,
+                products: Arc::new(merged),
                 warning: None,
             },
         );
@@ -141,7 +145,7 @@ mod tests {
         );
         let us = caches.get("en_US", &upstream).await.unwrap().products;
         assert_ne!(us[0].title, "Saved Australian catalogue");
-        let mut refreshed = us.clone();
+        let mut refreshed = (*us).clone();
         let category = refreshed[0].category;
         refreshed[0].title = "Updated US product".into();
         caches

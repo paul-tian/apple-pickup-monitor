@@ -35,6 +35,8 @@ use tokio::sync::{Mutex, RwLock, watch};
 #[derive(Default)]
 struct Health {
     next_check_at: Option<u64>,
+    completed_at: u64,
+    failures: u32,
     paced: bool,
     healthy: Option<bool>,
     notice: Option<String>,
@@ -56,6 +58,9 @@ pub struct App {
     refreshing: AtomicBool,
     manual_refreshing: AtomicBool,
     one_shot: AtomicBool,
+    automatic: AtomicBool,
+    wake: tokio::sync::Notify,
+    credentials_unread: AtomicBool,
     log_path: PathBuf,
     pub token: String,
     pub origin: String,
@@ -132,6 +137,7 @@ impl App {
                 Credentials::default()
             }
         };
+        let credentials_unread = notice.is_some();
         let client = AppleClient::new(ClientConfig {
             min_interval: Duration::from_secs(2),
             max_retries: 1,
@@ -151,6 +157,7 @@ impl App {
             WatcherConfig {
                 interval: Duration::from_secs(preferences.interval_seconds),
                 concurrency: 1,
+                jitter: 0.0,
                 ..Default::default()
             },
         );
@@ -182,6 +189,9 @@ impl App {
             refreshing: AtomicBool::new(false),
             manual_refreshing: AtomicBool::new(false),
             one_shot: AtomicBool::new(false),
+            automatic: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            credentials_unread: AtomicBool::new(credentials_unread),
             log_path,
             token,
             origin,
@@ -196,20 +206,40 @@ impl App {
         self.health.write().await.notice = Some(message);
     }
     async fn replace_targets(&self, mut targets: Vec<Target>) -> Result<(), String> {
-        let running = !self.one_shot.load(Ordering::Acquire) && self.watcher.is_running().await;
-        self.watcher.stop().await;
-        self.one_shot.store(false, Ordering::Release);
-        self.manual_refreshing.store(false, Ordering::Release);
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         group_nearby_targets(&mut targets, &self.catalog);
+
         self.db.save_targets(&targets)?;
-        self.observations.write().await.reset(&targets, generation);
-        self.watcher.set_targets(targets.clone()).await;
-        if running && !targets.is_empty() {
-            self.start_after_reset().await;
+        // An in-flight round finishes against its original target set. The
+        // projection filters removed rows, and the next round reads the new list.
+        if targets.is_empty() {
+            self.automatic.store(false, Ordering::Release);
+            self.watcher.stop().await;
+            self.one_shot.store(false, Ordering::Release);
+            self.manual_refreshing.store(false, Ordering::Release);
+            self.health.write().await.next_check_at = None;
+            self.wake.notify_one();
         }
-        let _ = self.watcher.snapshot().await;
+        if self.watcher.is_running().await {
+            self.observations.write().await.retain_targets(&targets);
+        } else {
+            self.observations
+                .write()
+                .await
+                .reset(&targets, self.generation.load(Ordering::Acquire));
+            self.watcher.set_targets(targets).await;
+        }
         Ok(())
+    }
+    async fn begin_round(&self, targets: Vec<Target>) {
+        // Persist a conservative restart guard even for timer-driven checks.
+        if let Err(e) = self.db.set("notBefore", &(now_ms() + 120_000)) {
+            self.report(e).await;
+        }
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.observations.write().await.reset(&targets, generation);
+        self.watcher.set_targets(targets).await;
+        self.health.write().await.next_check_at = None;
+        self.start_after_reset().await;
     }
     async fn start_after_reset(&self) {
         // The upstream cycle snapshot uses millisecond timestamps, whereas
@@ -325,9 +355,9 @@ async fn protect(State(app): State<Arc<App>>, request: Request, next: Next) -> R
     response
 }
 async fn state(State(app): State<Arc<App>>) -> ApiResult {
-    let one_shot = app.one_shot.load(Ordering::Acquire);
+    let _guard = app.operation.lock().await;
     let checking = app.watcher.is_running().await;
-    let running = checking && !one_shot;
+    let running = app.automatic.load(Ordering::Acquire);
     let observations = app.observations.read().await;
     let targets:Vec<Value>=app.db.targets()?.iter().map(|target| {
         let s=observations.row(target);
@@ -341,16 +371,21 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult {
     let prefs = app.preferences.read().await;
     let health = app.health.read().await;
     let creds = app.credentials.read().await;
+    let notice = if app.credentials_unread.load(Ordering::Acquire) {
+        Some("Keychain access failed. Save settings to retry before sending alerts.")
+    } else {
+        health.notice.as_deref()
+    };
     Ok(Json(
         json!({"version":env!("APPLE_PICKUP_APP_VERSION"),"running":running,"intervalSeconds":prefs.interval_seconds,
             "targets":targets,"notifications":app.db.history()?,"nextCheckAt":if running {health.next_check_at}else{None},
             "progress":if checking {observations.progress.clone()}else{None},
             "refreshingStock":app.manual_refreshing.load(Ordering::Acquire),
             "nextManualCheckAt":manual_check_after(&app)?,
-            "nextAllowedStartAt":app.db.get::<u64>("notBefore")?,
+            "nextAllowedStartAt":manual_check_after(&app)?,
             "notificationLanguage":prefs.notification_language,
-            "paced":health.paced,"healthy":health.healthy,"notice":health.notice,"catalogRefreshing":app.refreshing.load(Ordering::Relaxed),
-            "settings":{"pushoverEnabled":prefs.pushover_enabled,"barkEnabled":prefs.bark_enabled,
+            "paced":health.paced,"healthy":health.healthy,"notice":notice,"catalogRefreshing":app.refreshing.load(Ordering::Relaxed),
+            "settings":{"credentialsUnread":app.credentials_unread.load(Ordering::Acquire),"pushoverEnabled":prefs.pushover_enabled,"barkEnabled":prefs.bark_enabled,
                 "pushoverConfigured":!creds.pushover_token.is_empty()&&!creds.pushover_user.is_empty(),"barkConfigured":!creds.bark_url.is_empty()}
         }),
     ))
@@ -422,7 +457,7 @@ async fn catalog(State(app): State<Arc<App>>, Query(input): Query<RegionQuery>) 
         app.health.write().await.notice = Some(warning.clone());
     }
     Ok(Json(
-        json!({"locale":input.locale,"stores":stores,"products":snapshot.products,"notice":snapshot.warning}),
+        json!({"locale":input.locale,"stores":stores,"products":snapshot.products.as_ref(),"notice":snapshot.warning}),
     ))
 }
 #[derive(Deserialize)]
@@ -448,6 +483,7 @@ async fn add_targets(State(app): State<Arc<App>>, Json(input): Json<AddTargets>)
         .await?
         .products;
     let mut targets = app.db.targets()?;
+    let original_count = targets.len();
     for number in &input.store_numbers {
         if retired_store(&input.locale, number) {
             return Err(bad(
@@ -477,13 +513,16 @@ async fn add_targets(State(app): State<Arc<App>>, Json(input): Json<AddTargets>)
             }
         }
     }
+    if targets.len() == original_count {
+        return ok();
+    }
     validate_targets(&targets).map_err(bad)?;
     app.replace_targets(targets).await?;
     ok()
 }
 fn validate_targets(targets: &[Target]) -> Result<(), String> {
     if targets.len() > 100 {
-        return Err("This prototype supports up to 100 store/product combinations.".into());
+        return Err("Apple Pickup Monitor supports up to 100 store/product combinations.".into());
     }
     let mut parts: HashMap<&str, HashSet<&str>> = HashMap::new();
     for target in targets {
@@ -508,13 +547,23 @@ fn validate_targets(targets: &[Target]) -> Result<(), String> {
     Ok(())
 }
 #[derive(Deserialize)]
-struct RemoveTarget {
-    key: String,
+#[serde(untagged)]
+enum RemoveTarget {
+    Batch { keys: HashSet<String> },
+    Single { key: String },
 }
 async fn remove_target(State(app): State<Arc<App>>, Json(input): Json<RemoveTarget>) -> ApiResult {
     let _guard = app.operation.lock().await;
+    let keys = match input {
+        RemoveTarget::Single { key } => HashSet::from([key]),
+        RemoveTarget::Batch { keys } => keys,
+    };
     let mut targets = app.db.targets()?;
-    targets.retain(|t| t.key().to_string() != input.key);
+    let before = targets.len();
+    targets.retain(|t| !keys.contains(&t.key().to_string()));
+    if targets.len() == before {
+        return ok();
+    }
     app.replace_targets(targets).await?;
     ok()
 }
@@ -524,34 +573,30 @@ struct Monitor {
 }
 async fn monitor(State(app): State<Arc<App>>, Json(input): Json<Monitor>) -> ApiResult {
     let _guard = app.operation.lock().await;
-    if input.running && app.one_shot.swap(false, Ordering::AcqRel) {
-        // Starting automatic monitoring during a manual round promotes that
-        // same round; it must not start another fetch or stop on completion.
-        return ok();
-    }
-    if input.running && !app.watcher.is_running().await {
-        if app.db.targets()?.is_empty() {
+    if input.running {
+        if app.automatic.load(Ordering::Acquire) {
+            return ok();
+        }
+        if app.one_shot.swap(false, Ordering::AcqRel) {
+            app.automatic.store(true, Ordering::Release);
+            return ok();
+        }
+        let targets = app.db.targets()?;
+        if targets.is_empty() {
             return Err(bad("Add a store and product before starting."));
         }
-        let not_before = app.db.get::<u64>("notBefore")?.unwrap_or(0);
-        if not_before > now_ms() {
+        if manual_check_after(&app)? > now_ms() {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "Allow {} seconds before restarting so Apple's request cooldown is respected.",
-                    (not_before - now_ms()) / 1000 + 1
-                ),
+                "Wait for the current request cooldown before refreshing again.".into(),
             ));
         }
+        app.automatic.store(true, Ordering::Release);
+        app.begin_round(targets).await;
+    } else {
+        app.automatic.store(false, Ordering::Release);
         app.health.write().await.next_check_at = None;
-        let generation = app.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        app.observations
-            .write()
-            .await
-            .reset(&app.db.targets()?, generation);
-        app.db.set("notBefore", &(now_ms() + 120_000))?;
-        app.start_after_reset().await;
-    } else if !input.running {
+        app.wake.notify_one();
         app.watcher.stop().await;
         app.one_shot.store(false, Ordering::Release);
         app.manual_refreshing.store(false, Ordering::Release);
@@ -582,19 +627,13 @@ async fn refresh_stock(State(app): State<Arc<App>>) -> ApiResult {
         // Repeated clicks join the existing manual round, never queue another.
         return ok();
     }
-    let running = app.watcher.is_running().await;
-    let next = app.health.read().await.next_check_at;
-    let checking = running
-        && (app.observations.read().await.progress.is_some()
-            || next.is_none_or(|at| at <= now_ms()));
+    let running = app.automatic.load(Ordering::Acquire);
+    let checking = app.watcher.is_running().await;
     if !checking && manual_check_after(&app)? > now_ms() {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Wait for the current request cooldown before refreshing again.".into(),
         ));
-    }
-    if !checking {
-        app.db.set("notBefore", &(now_ms() + 120_000))?;
     }
     app.db.set("manualNotBefore", &(now_ms() + 30_000))?;
     app.manual_refreshing.store(true, Ordering::Release);
@@ -604,19 +643,23 @@ async fn refresh_stock(State(app): State<Arc<App>>) -> ApiResult {
         return ok();
     }
 
-    // The upstream actor has no check-now command. Stop an idle schedule and
-    // restart the same actor/client, keeping its actual HTTP request budget.
-    // Real backoff is persisted separately and was checked above.
-    app.watcher.stop().await;
-    let generation = app.generation.fetch_add(1, Ordering::AcqRel) + 1;
-    app.observations.write().await.reset(&targets, generation);
-    app.health.write().await.next_check_at = None;
     app.one_shot.store(!running, Ordering::Release);
-    app.start_after_reset().await;
+    app.begin_round(targets).await;
+    app.wake.notify_one();
     ok()
 }
-async fn settings(State(app): State<Arc<App>>, Json(input): Json<Preferences>) -> ApiResult {
+async fn settings(State(app): State<Arc<App>>, Json(mut payload): Json<Value>) -> ApiResult {
     let _guard = app.operation.lock().await;
+    if let Some(object) = payload.as_object_mut()
+        && !object.contains_key("notificationLanguage")
+    {
+        object.insert(
+            "notificationLanguage".into(),
+            json!(app.preferences.read().await.notification_language),
+        );
+    }
+    let input: Preferences =
+        serde_json::from_value(payload).map_err(|_| bad("Invalid monitoring settings."))?;
     if !["en", "zh-Hans", "zh-Hant"].contains(&input.notification_language.as_str()) {
         return Err(bad("Choose a supported notification language."));
     }
@@ -637,7 +680,17 @@ async fn settings(State(app): State<Arc<App>>, Json(input): Json<Preferences>) -
     app.watcher
         .set_interval(Duration::from_secs(input.interval_seconds))
         .await;
-    *app.preferences.write().await = input;
+    let interval = input.interval_seconds;
+    let old = std::mem::replace(&mut *app.preferences.write().await, input);
+    if interval != old.interval_seconds && app.automatic.load(Ordering::Acquire) {
+        let mut h = app.health.write().await;
+        if h.next_check_at.is_some() {
+            let next = (h.completed_at + interval * 1000).max(manual_check_after(&app)?);
+            h.paced = next > h.completed_at + interval * 1000;
+            h.next_check_at = Some(next);
+            app.wake.notify_one();
+        }
+    }
     ok()
 }
 #[derive(Deserialize)]
@@ -669,7 +722,46 @@ async fn credentials(State(app): State<Arc<App>>, Json(input): Json<CredentialIn
     // Keychain may wait on a user prompt. It must not hold the monitor's
     // controller lock, which is needed to finish/cancel a one-shot refresh.
     let _guard = app.credential_operation.lock().await;
-    let mut value = app.credentials.read().await.clone();
+    // Never merge a partial edit into an empty fallback after a failed read.
+    let retry = app.credentials_unread.load(Ordering::Acquire);
+    let current = if retry {
+        let store = app.credential_store.clone();
+        tokio::task::spawn_blocking(move || store.load())
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        Ok(app.credentials.read().await.clone())
+    };
+    let changed = [&input.pushover_token, &input.pushover_user, &input.bark_url]
+        .iter()
+        .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()));
+    let value = merge_credentials(current, input)?;
+    if changed {
+        let store = app.credential_store.clone();
+        let saved = value.clone();
+        tokio::task::spawn_blocking(move || store.save(&saved))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    *app.credentials.write().await = value;
+    if retry {
+        app.credentials_unread.store(false, Ordering::Release);
+        let mut health = app.health.write().await;
+        if health
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("notification credentials"))
+        {
+            health.notice = None;
+        }
+    }
+    ok()
+}
+fn merge_credentials(
+    current: Result<Credentials, String>,
+    input: CredentialInput,
+) -> Result<Credentials, ApiError> {
+    let mut value = current?;
     for (dest, source) in [
         (&mut value.pushover_token, input.pushover_token),
         (&mut value.pushover_user, input.pushover_user),
@@ -680,13 +772,7 @@ async fn credentials(State(app): State<Arc<App>>, Json(input): Json<CredentialIn
         }
     }
     value.validate().map_err(bad)?;
-    let store = app.credential_store.clone();
-    let saved = value.clone();
-    tokio::task::spawn_blocking(move || store.save(&saved))
-        .await
-        .map_err(|e| e.to_string())??;
-    *app.credentials.write().await = value;
-    ok()
+    Ok(value)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -783,12 +869,8 @@ async fn refresh_catalog(
             let updated = app.catalog.products(&input.locale).map_err(|e| e.to_string())?;
             app.products.replace_category(&input.locale, input.category, updated, &app.catalog).await
         }.await;
-        match result {
-            Ok(()) => {
-                app.health.write().await.notice =
-                    Some(format!("Product catalogue refreshed for {}.", input.locale))
-            }
-            Err(e) => app.report(e).await,
+        if let Err(e) = result {
+            app.report(e).await;
         }
         app.refreshing.store(false, Ordering::SeqCst);
     });
@@ -806,11 +888,32 @@ async fn consume_events(
     mut events: tokio::sync::mpsc::Receiver<Event>,
     mut progress: tokio::sync::mpsc::UnboundedReceiver<FetchEvent>,
 ) {
+    let mut quit = app.quit.subscribe();
     loop {
+        let deadline = app.health.read().await.next_check_at;
+        let wait = Duration::from_millis(deadline.unwrap_or(0).saturating_sub(now_ms()));
         // Fetch completion is enqueued before the core can publish its cycle.
         // Drain it first so reconciliation can never inflate a response timestamp.
         let event = tokio::select! {
             biased;
+            _ = quit.changed() => return,
+            _ = app.wake.notified() => continue,
+            _ = tokio::time::sleep(wait), if deadline.is_some() => {
+                let _guard = app.operation.lock().await;
+                if app.automatic.load(Ordering::Acquire)
+                    && app.health.read().await.next_check_at.is_some_and(|at| at <= now_ms())
+                    && !app.watcher.is_running().await {
+                    match app.db.targets() {
+                        Ok(targets) if !targets.is_empty() => app.begin_round(targets).await,
+                        _ => {
+                            app.automatic.store(false, Ordering::Release);
+                            app.health.write().await.next_check_at = None;
+                            app.report("Could not load monitoring targets.".into()).await;
+                        }
+                    }
+                }
+                continue;
+            }
             Some(fetch) = progress.recv() => { consume_progress(&app, fetch).await; continue; }
             event = events.recv() => match event {Some(event)=>event,None=>break},
         };
@@ -822,7 +925,9 @@ async fn consume_events(
         } = event
         {
             let _guard = app.operation.lock().await;
-            if !app.observations.read().await.accepts_cycle(&snapshot) {
+            if !app.watcher.is_running().await
+                || !app.observations.read().await.accepts_cycle(&snapshot)
+            {
                 continue;
             }
             let one_shot = app.one_shot.load(Ordering::Acquire);
@@ -844,52 +949,65 @@ async fn consume_events(
                     Availability::Unknown(UnknownReason::Blocked { .. })
                 )
             });
-            let next = now_ms() + next_check_in_secs * 1000;
-            let not_before = if blocked {
-                // The core's block state is process-local. A restart uses the
-                // longest core cooldown rather than resetting an escalated block.
-                next.max(now_ms() + 30 * 60_000)
-            } else {
-                next
-            };
-            if let Err(error) = app.db.set("notBefore", &not_before) {
-                app.report(error).await;
-            }
+            // The controller owns the wait between rounds. Keep the same
+            // watcher/client for its HTTP budget, and preserve exponential backoff.
+            app.watcher.stop().await;
             let rate_limited = snapshot.iter().any(|s| {
                 matches!(
                     s.availability,
                     Availability::Unknown(UnknownReason::RateLimited)
                 )
             });
-            let all_failed =
+            let failed =
                 !snapshot.is_empty() && snapshot.iter().all(|s| s.availability.is_failure());
-            let cooldown = if blocked {
-                not_before
-            } else if rate_limited || all_failed {
-                next.max(
+            let completed = now_ms();
+            let mut health = app.health.write().await;
+            health.failures = if failed {
+                (health.failures + 1).min(3)
+            } else {
+                0
+            };
+            let base = prefs.interval_seconds * 1000;
+            let mut cooldown = completed + (base << health.failures);
+            if !failed && !rate_limited && !blocked {
+                cooldown = 0;
+            }
+            if blocked {
+                cooldown = cooldown.max(completed + 30 * 60_000);
+            }
+            if rate_limited || blocked {
+                cooldown = cooldown.max(
                     app.db
                         .get::<u64>("stockCooldownUntil")
                         .ok()
                         .flatten()
-                        .unwrap_or(0),
-                )
-            } else {
-                0
-            };
-            if let Err(error) = app.db.set("stockCooldownUntil", &cooldown) {
-                app.report(error).await;
+                        .unwrap_or_default(),
+                );
             }
-            if one_shot {
-                app.watcher.stop().await;
-                app.one_shot.store(false, Ordering::Release);
+            if paced {
+                cooldown = cooldown.max(completed + next_check_in_secs * 1000);
             }
+            let next = (completed + base).max(cooldown);
+            let restart = cooldown.max(completed + 30_000);
+            if let Err(e) = app
+                .db
+                .set("stockCooldownUntil", &cooldown)
+                .and_then(|_| app.db.set("notBefore", &restart))
+            {
+                health.notice = Some(e);
+            }
+            app.one_shot.store(false, Ordering::Release);
             app.manual_refreshing.store(false, Ordering::Release);
-            let mut health = app.health.write().await;
-            health.next_check_at = (!one_shot).then_some(next);
-            health.paced = paced;
+            health.completed_at = completed;
+            health.next_check_at = app.automatic.load(Ordering::Acquire).then_some(next);
+            health.paced = cooldown > completed + base;
             health.healthy = Some(healthy);
             if !healthy {
-                health.notice=Some(if blocked {"Apple is temporarily blocking checks. The monitor will wait before trying again."}else{"Some checks could not confirm availability. See the affected products below."}.into());
+                health.notice = Some(if blocked {
+                    "Apple is temporarily blocking checks. The monitor will wait before trying again."
+                } else {
+                    "Some checks could not confirm availability. See the affected products below."
+                }.into());
             } else if health.notice.as_deref().is_some_and(|n| {
                 n.starts_with("Some checks") || n.starts_with("Apple is temporarily")
             }) {
@@ -910,15 +1028,9 @@ async fn consume_progress(app: &App, event: FetchEvent) {
     if generation != app.generation.load(Ordering::Acquire) || !app.watcher.is_running().await {
         return;
     }
-    let targets = match app.db.targets() {
-        Ok(t) => t,
-        Err(e) => {
-            app.report(e).await;
-            return;
-        }
-    };
+
     let started = matches!(event, FetchEvent::Started { .. });
-    let rows = app.observations.write().await.apply(event, &targets);
+    let rows = app.observations.write().await.apply_round(event);
     if started {
         app.health.write().await.next_check_at = None;
     }
@@ -983,12 +1095,25 @@ async fn consume_progress(app: &App, event: FetchEvent) {
 }
 async fn deliver_notifications(app: Arc<App>) {
     let mut quit = app.quit.subscribe();
+    let mut maintenance = tokio::time::interval(Duration::from_secs(60));
+    let mut dispatch = tokio::time::interval(Duration::from_secs(2));
+    dispatch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {_=quit.changed()=>break,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
-        // Serialize dispatch with removal/pause so committed changes take effect
-        // before any subsequent provider request begins.
+        tokio::select! {
+            _ = quit.changed() => break,
+            _ = maintenance.tick() => {
+                if let Err(e) = app.db.maintain_history() { app.report(e).await; }
+                continue;
+            },
+            _ = dispatch.tick() => {}
+
+        }
+        // Serialize eligibility checks with pause and target changes.
         let _guard = app.operation.lock().await;
-        if app.one_shot.load(Ordering::Acquire) || !app.watcher.is_running().await {
+        if *quit.borrow()
+            || !app.automatic.load(Ordering::Acquire)
+            || app.credentials_unread.load(Ordering::Acquire)
+        {
             continue;
         }
         let job = match app.db.next_delivery() {
@@ -1010,6 +1135,10 @@ async fn deliver_notifications(app: Arc<App>) {
         };
         let result = if enabled {
             let creds = app.credentials.read().await.clone();
+            // Claim the send under the controller lock, then let pause and
+            // edits proceed while the provider responds. finish_delivery uses
+            // the original id/attempt to ignore canceled or expired jobs.
+            drop(_guard);
             app.notifier
                 .send(
                     &job.channel,
@@ -1069,6 +1198,9 @@ mod tests {
             refreshing: AtomicBool::new(false),
             manual_refreshing: AtomicBool::new(false),
             one_shot: AtomicBool::new(false),
+            automatic: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            credentials_unread: AtomicBool::new(false),
             log_path: dir.path().join("test.log"),
             token: "test-secret".into(),
             origin: "http://127.0.0.1:8765".into(),
@@ -1177,6 +1309,187 @@ mod tests {
         .expect("manual refresh did not finish");
     }
 
+    #[test]
+    fn partial_credentials_require_a_successful_read() {
+        let edit = || CredentialInput {
+            bark_url: Some("https://example.invalid/new".into()),
+            pushover_token: None,
+            pushover_user: None,
+        };
+        assert!(merge_credentials(Err("access denied".into()), edit()).is_err());
+        let original = Credentials {
+            pushover_token: "a".repeat(30),
+            pushover_user: "b".repeat(30),
+            ..Default::default()
+        };
+        let merged = merge_credentials(Ok(original.clone()), edit())
+            .ok()
+            .unwrap();
+        assert_eq!(merged.pushover_user, original.pushover_user);
+        assert_eq!(merged.pushover_token, original.pushover_token);
+        assert_eq!(merged.bark_url, "https://example.invalid/new");
+    }
+
+    #[tokio::test]
+    async fn paused_stock_does_not_consume_the_next_automatic_alert() {
+        let fetcher = ManualFetcher::new("");
+        fetcher.permits.add_permits(2);
+        let (app, _dir) = test_app_with_fetcher(fetcher).await;
+        app.replace_targets(vec![manual_target()]).await.unwrap();
+        app.preferences.write().await.pushover_enabled = true;
+        api(&app, "POST", "/api/monitor/refresh", json!({})).await;
+        wait_for_manual_end(&app).await;
+        assert!(app.db.history().unwrap().is_empty());
+        app.db.set("manualNotBefore", &0u64).unwrap();
+        assert_eq!(
+            api(&app, "POST", "/api/monitor", json!({"running":true}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.health.read().await.next_check_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.db.history().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edits_preserve_backoff_and_web_settings_preserve_language() {
+        let fetcher = ManualFetcher::new("rate_limited");
+        fetcher.permits.add_permits(1);
+        let (app, _dir) = test_app_with_fetcher(fetcher.clone()).await;
+        let mut targets = vec![manual_target()];
+        for id in ["B", "C"] {
+            let mut other = manual_target();
+            other.part_number = id.into();
+            targets.push(other);
+        }
+        app.replace_targets(targets.clone()).await.unwrap();
+        api(&app, "PUT", "/api/language", json!({"language":"zh-Hans"})).await;
+        api(&app, "PUT", "/api/settings", json!({"intervalSeconds":30})).await;
+        api(&app, "POST", "/api/monitor", json!({"running":true})).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.health.read().await.next_check_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, state) = api(&app, "GET", "/api/state", Value::Null).await;
+        assert_eq!(state["notificationLanguage"], "zh-Hans");
+        assert_eq!(state["nextManualCheckAt"], state["nextAllowedStartAt"]);
+        assert_eq!(state["nextCheckAt"], state["nextManualCheckAt"]);
+        assert!(state["nextCheckAt"].as_u64().unwrap() > now_ms() + 110_000);
+        for input in [
+            json!({"key":"missing"}),
+            json!({"keys":[targets[1].key().to_string(),targets[2].key().to_string()]}),
+        ] {
+            assert_eq!(
+                api(&app, "POST", "/api/targets/remove", input).await.0,
+                StatusCode::OK
+            );
+        }
+        let (_, after) = api(&app, "GET", "/api/state", Value::Null).await;
+        assert_eq!(after["nextCheckAt"], state["nextCheckAt"]);
+        assert_eq!(after["targets"].as_array().unwrap().len(), 1);
+        assert_eq!(fetcher.calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn editing_a_live_round_never_restarts_or_revives_removed_rows() {
+        let fetcher = ManualFetcher::new("");
+        let (app, _dir) = test_app_with_fetcher(fetcher.clone()).await;
+        let first = manual_target();
+        let mut second = first.clone();
+        second.part_number = "second".into();
+        app.replace_targets(vec![first.clone(), second.clone()])
+            .await
+            .unwrap();
+        app.preferences.write().await.pushover_enabled = true;
+        api(&app, "POST", "/api/monitor", json!({"running":true})).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fetcher.calls.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        api(
+            &app,
+            "POST",
+            "/api/targets/remove",
+            json!({"keys":[first.key().to_string()]}),
+        )
+        .await;
+        app.replace_targets(vec![second.clone(), first.clone()])
+            .await
+            .unwrap();
+        fetcher.permits.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.health.read().await.next_check_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::Acquire), 1);
+        assert!(
+            app.observations
+                .read()
+                .await
+                .row(&first)
+                .last_checked_ms
+                .is_none()
+        );
+        let jobs = app.db.history().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_key, Some(second.key().to_string()));
+    }
+
+    #[tokio::test]
+    async fn changing_interval_reschedules_the_pending_round() {
+        let fetcher = ManualFetcher::new("");
+        fetcher.permits.add_permits(1);
+        let (app, _dir) = test_app_with_fetcher(fetcher.clone()).await;
+        app.replace_targets(vec![manual_target()]).await.unwrap();
+        api(&app, "POST", "/api/monitor", json!({"running":true})).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.health.read().await.next_check_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let completed = app.health.read().await.completed_at;
+        for interval in [300, 30] {
+            api(
+                &app,
+                "PUT",
+                "/api/settings",
+                json!({"intervalSeconds":interval}),
+            )
+            .await;
+            assert_eq!(
+                app.health.read().await.next_check_at,
+                Some(completed + interval * 1000)
+            );
+        }
+        app.health.write().await.completed_at = now_ms() - 31_000;
+        api(&app, "PUT", "/api/settings", json!({"intervalSeconds":31})).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fetcher.calls.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        api(&app, "POST", "/api/monitor", json!({"running":false})).await;
+    }
+
     #[tokio::test]
     async fn manual_refresh_from_pause_is_one_round_and_has_a_30_second_floor() {
         let fetcher = ManualFetcher::new("");
@@ -1245,7 +1558,7 @@ mod tests {
         );
         fetcher.permits.add_permits(1);
         wait_for_manual_end(&app).await;
-        assert!(app.watcher.is_running().await);
+        assert!(app.automatic.load(Ordering::Acquire));
         assert_eq!(fetcher.calls.load(Ordering::Acquire), 1);
         assert!(app.health.read().await.next_check_at.unwrap() > now_ms() + 120_000);
         // Advance only the 30s manual gate; the configured 300s wait remains.
@@ -1257,7 +1570,7 @@ mod tests {
         fetcher.permits.add_permits(1);
         wait_for_manual_end(&app).await;
         assert_eq!(fetcher.calls.load(Ordering::Acquire), 2);
-        assert!(app.watcher.is_running().await);
+        assert!(app.automatic.load(Ordering::Acquire));
         assert_eq!(app.preferences.read().await.interval_seconds, 300);
         assert_eq!(
             api(&app, "GET", "/api/state", Value::Null).await.1["running"],

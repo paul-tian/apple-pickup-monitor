@@ -116,7 +116,10 @@ impl Notifier {
             .timeout(Duration::from_secs(12))
             // Never forward a POST containing credentials through a redirect.
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("ApplePickupMonitor/0.1")
+            .user_agent(concat!(
+                "ApplePickupMonitor/",
+                env!("APPLE_PICKUP_APP_VERSION")
+            ))
             .build()
             .map_err(|_| "Could not initialize the notification HTTP client.".to_owned())?;
         Ok(Self { http })

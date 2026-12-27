@@ -4,3 +4,7 @@ dist/
 .local-test/
 .DS_Store
 *.log
+xcuserdata/
+*.xcuserstate
+Signing.local.xcconfig
+__pycache__/

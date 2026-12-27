@@ -15,16 +15,23 @@ if [[ ! -d "$APP/Contents" ]]; then
   exit 1
 fi
 APP="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
-/usr/bin/codesign --verify --strict --verbose=2 "$APP"
-SIGNATURE="$(/usr/bin/codesign --display --verbose=4 "$APP" 2>&1)"
-if [[ "$SIGNATURE" != *'Authority=Developer ID Application:'* ]]; then
-  printf '%s\n' 'Notarization requires a Developer ID Application signed build. Rebuild with SIGNING_IDENTITY.' >&2
-  exit 1
-fi
-if [[ "$SIGNATURE" != *'(runtime)'* ]]; then
-  printf '%s\n' 'The app must be signed with the hardened runtime enabled.' >&2
-  exit 1
-fi
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+team=""
+for item in "$APP" "$APP/Contents/Helpers/apple-pickup-monitor"; do
+  signature="$(/usr/bin/codesign --display --verbose=4 "$item" 2>&1)"
+  item_team="$(/usr/bin/awk -F= '/^TeamIdentifier=/{print $2}' <<< "$signature")"
+  if [[ "$signature" != *'Authority=Developer ID Application:'* ||
+        "$signature" != *'(runtime)'* || "$signature" != *'Timestamp='* ||
+        ! "$item_team" =~ ^[A-Z0-9]{10}$ ]]; then
+    printf 'Expected a timestamped Developer ID Application signature with hardened runtime on %s\n' "$item" >&2
+    exit 1
+  fi
+  if [[ -n "$team" && "$team" != "$item_team" ]]; then
+    printf '%s\n' 'App and helper must be signed by the same team.' >&2
+    exit 1
+  fi
+  team="$item_team"
+done
 
 STAGING_ROOT="$(mktemp -d "$(dirname "$APP")/.notarize.XXXXXX")"
 trap 'rm -rf "$STAGING_ROOT"' EXIT

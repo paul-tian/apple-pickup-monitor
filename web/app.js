@@ -220,7 +220,7 @@
     $('#watch-detail').textContent = targets.length ? `Across ${storeCount} Apple Store${storeCount === 1 ? '' : 's'}` : 'Products and stores you’re following';
     $('#available-count').textContent = available;
     $('#available-detail').textContent = targets.length ? (available ? `${available} match${available === 1 ? '' : 'es'} on your monitoring list` : unknown ? `${unknown} target${unknown === 1 ? '' : 's'} awaiting confirmation` : 'We’ll let you know when that changes') : 'Waiting for your first check';
-    $('#app-version').textContent = state.version ? `v${state.version}` : 'Prototype';
+    $('#app-version').textContent = state.version ? `v${state.version}` : 'Pickup Monitor';
     updateConnectionStatus(serviceConnected);
     const button = $('#monitor-toggle');
     const active = state.running || state.refreshingStock;
@@ -487,6 +487,12 @@
     if (!Number.isInteger(settings.intervalSeconds) || settings.intervalSeconds < 30 || settings.intervalSeconds > 3600) {
       showMessage(message, 'Choose an interval between 30 and 3,600 seconds.'); return;
     }
+    if (state?.settings?.credentialsUnread) {
+      try {
+        await send('/api/credentials', {}, 'PUT');
+        state = await api('/api/state');
+      } catch (error) { showMessage(message, error.message); return; }
+    }
     if (settings.pushoverEnabled && !state?.settings?.pushoverConfigured && (!pushoverToken || !pushoverUser)) {
       showMessage(message, 'Enter both your Pushover application token and user key to enable Pushover.'); return;
     }
@@ -503,7 +509,7 @@
       await poll();
       $('#pushover-configured').textContent = state?.settings?.pushoverConfigured ? 'Saved' : '';
       $('#bark-configured').textContent = state?.settings?.barkConfigured ? 'Saved' : '';
-      showMessage(message, 'Settings saved. You can send a test notification below.', 'success');
+      showMessage(message, 'Settings saved.', 'success');
       toast('Settings saved.');
     } catch (error) { showMessage(message, error.message); }
     finally { button.disabled = false; button.removeAttribute('aria-busy'); }
@@ -512,14 +518,14 @@
   $$('[data-test-channel]').forEach((button) => button.addEventListener('click', async () => {
     const channel = button.dataset.testChannel;
     const name = channel === 'pushover' ? 'Pushover' : 'Bark';
-    if ($('#pushover-token').value || $('#pushover-user').value || $('#bark-url').value) {
-      showMessage($('#settings-message'), 'Save your updated credentials before sending a test.'); return;
-    }
+    const draft = channel === 'pushover'
+      ? { pushoverToken: $('#pushover-token').value.trim(), pushoverUser: $('#pushover-user').value.trim() }
+      : { barkUrl: $('#bark-url').value.trim() };
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     button.textContent = 'Sending…';
     try {
-      await send('/api/notifications/test', { channel });
+      await send('/api/notifications/test', { channel, ...draft });
       showMessage($('#settings-message'), `${name} test requested. Check your device and notification history for delivery status.`, 'success');
       await poll();
     } catch (error) { showMessage($('#settings-message'), error.message); }

@@ -88,6 +88,8 @@ do {
         try expect(L10n.text("Pause", language: "zh-Hant") == "暫停", "Traditional Chinese resource missing")
     }
 
+    try expect(L10n.text("Could not read notification credentials from Keychain (macOS error -25308).", language: "zh-Hans").contains("钥匙串"), "Keychain errors must be localized")
+    try expect(L10n.text("Bark rejected the notification (HTTP 401 Unauthorized). Check the credentials.", language: "zh-Hans").contains("Bark 拒绝了通知（HTTP 401"), "Provider errors must preserve status")
     print("Native model tests passed: state, availability, progress, notifications, regions and localization.")
 } catch let failure as TestFailure {
     fputs("Native model test failed: \(failure.message)\n", stderr)

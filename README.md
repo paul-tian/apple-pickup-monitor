@@ -21,9 +21,9 @@ The native app communicates with its engine through private parent/child pipes. 
 - Pushover and Bark notifications with test actions.
 - Hornsby (R458) is excluded because it permanently closed; older monitoring targets for that store are removed on startup.
 
-The polling interval defaults to 30 seconds and accepts 30–3600 seconds. Existing saved intervals are preserved. This setting is the base round interval; request pacing and backoff can extend the actual wait. The app displays progress and the next scheduled check. Catalogue refreshes are limited to one per five minutes. After an Apple block, restarting conservatively preserves a wait of up to 30 minutes instead of bypassing the upstream cooldown.
+The polling interval defaults to 30 seconds and accepts 30–3600 seconds. Existing saved intervals are preserved. Automatic rounds wait at least this long after completion. Changing the interval recalculates the pending deadline immediately. Request pacing and backoff can extend the wait. Edits take effect on the next round, and removing the last target stops monitoring. The app displays progress and the next scheduled check. Catalogue refreshes are limited to one per five minutes. After an Apple block, restarting conservatively preserves a wait of up to 30 minutes instead of bypassing the upstream cooldown.
 
-**Refresh now** (⇧⌘R) fetches current pickup availability for all saved monitoring targets. During automatic monitoring it brings the next round forward without changing the configured interval. While paused, it performs one round and stays paused; **Stop refresh** cancels that round. Paused manual checks update stock results without sending notifications. Refresh requests share the normal Apple client, request budget, and cooldowns, with at least 30 seconds between manual requests. The button is disabled during an active round or cooldown, and repeated requests do not create overlapping rounds. It refreshes stock availability rather than the product catalogue.
+**Refresh now** (⇧⌘R) fetches current pickup availability for all saved monitoring targets. During automatic monitoring it brings the next round forward without changing the configured interval. While paused, it performs one round and stays paused; **Stop refresh** cancels that round. Paused manual checks update stock results without sending notifications. If stock is still available when automatic monitoring confirms it, the app queues an alert unless it already queued one for that availability period. Refresh requests share the normal Apple client, request budget, and cooldowns, with at least 30 seconds between manual requests. The button is disabled during an active round or cooldown, and repeated requests do not create overlapping rounds. It refreshes stock availability rather than the product catalogue.
 
 This remains a development build until the signed distribution workflow is completed. The earlier service prototype passed live Apple Australia checks on 26 October 2026. These were point-in-time integration tests, not a guarantee of current stock or future endpoint availability. Real notification delivery needs to be verified with your own credentials.
 
@@ -41,7 +41,7 @@ Australia and the United States have been tested against the live Apple endpoint
 
 ## Build and run in Xcode
 
-Start with a Mac, Xcode (including its first-launch components), and internet access. No Homebrew or existing Rust/CMake installation is required. The native target uses Xcode's recommended minimum macOS version, currently macOS 14.
+Start with a Mac, Xcode (including its first-launch components), and internet access. No Homebrew or existing Rust/CMake installation is required. The app targets macOS 14 or newer.
 
 After cloning, run this once from the repository folder:
 
@@ -57,7 +57,7 @@ Setup requires no administrator privileges, changes no shell profiles or system 
 
 1. Open `ApplePickupMonitor.xcodeproj`.
 2. Select the **Apple Pickup Monitor** scheme and **My Mac**.
-3. Select your development team in Signing settings, or **Sign to Run Locally** for an ad-hoc build.
+3. Use the default **Sign to Run Locally**, or configure local signing as described below.
 4. Build and run. The first build downloads the pinned upstream core and Cargo dependencies.
 
 The project's **Build and embed monitoring helper** phase compiles the pinned Rust core and places the executable inside the app bundle. It checks requested Rust targets and CMake before compilation; missing build tools produce setup instructions instead of installing tools during an Xcode build.
@@ -72,7 +72,14 @@ For a packaged local build:
 
 The result is `dist/Apple Pickup Monitor.app`. The script uses `xcodebuild`, embeds the helper, checks runtime library paths, and preserves Xcode's signatures. It honors the project's signing settings unless `SIGNING_IDENTITY` is supplied. The default packaged build matches the current Mac. For an Intel build on Apple Silicon, set `APPLE_PICKUP_TARGET=x86_64-apple-darwin`; the setup script already installs its Rust target. Xcode Release/Archive can request both architectures; the helper phase builds each requested target and combines them with `lipo`. Cross-architecture builds need separate validation before release.
 
-The Xcode target uses Apple Development signing for local builds. Select your development team in Signing settings. The helper uses the fixed signing identifier `com.paultian.apple-pickup-monitor.engine` so certificate-signed rebuilds retain its Keychain identity. `SIGNING_IDENTITY=- ./scripts/build-app.sh` explicitly creates an ad-hoc build when no signing certificate is available, but rebuilt ad-hoc helpers can prompt again for Keychain access. Switching from an older build or between development and Developer ID signing may require one new authorization for existing credentials. Use the release script below for Developer ID distribution. User script sandboxing is disabled specifically so Cargo can compile and package the helper in its build phase; App Sandbox is not enabled.
+For stable development signatures across rebuilds, create an ignored `Signing.local.xcconfig` beside `Signing.xcconfig` with your own settings:
+
+```xcconfig
+DEVELOPMENT_TEAM = YOURTEAMID
+CODE_SIGN_IDENTITY = Apple Development
+```
+
+Fresh clones default to ad-hoc signing. The helper uses the fixed signing identifier `com.paultian.apple-pickup-monitor.engine` so certificate-signed rebuilds retain its Keychain identity. `SIGNING_IDENTITY=- ./scripts/build-app.sh` explicitly creates an ad-hoc build when no signing certificate is available, but rebuilt ad-hoc helpers can prompt again for Keychain access. Switching from an older build or between development and Developer ID signing may require one new authorization for existing credentials. Use the release script below for Developer ID distribution. User script sandboxing is disabled specifically so Cargo can compile and package the helper in its build phase; App Sandbox is not enabled.
 
 ## Application data
 
@@ -89,9 +96,9 @@ The helper's `--data-dir PATH` option isolates its files and Keychain namespace 
 
 ## Notifications
 
-Pushover requires an application API token and user/group key. Bark uses the push address supplied by its app or your Bark server. Enter these in the native settings panel and send a test notification before saving. Tests use the entered values, falling back to saved credentials for blank fields, without storing changes. Click Save settings to store credentials in Keychain and apply the notification preferences.
+Pushover requires an application API token and user/group key. Bark uses the push address supplied by its app or your Bark server. Enter these in the native settings panel and send a test notification before saving. If the initial Keychain read failed, saving retries that read before merging changes. If access fails it leaves the record untouched. Tests use the entered values, falling back to saved credentials for blank fields, without storing changes. Click Save settings to store credentials in Keychain and apply the notification preferences.
 
-Alerts are triggered by newly observed availability. Confirmed stock state survives restarts, and a temporary unknown result does not rearm an alert. A confirmed unavailable result rearms the next restock alert. The durable outbox makes at most three delivery attempts and expires an alert 15 minutes after its observation. Removing a monitoring target or confirming it unavailable cancels pending alerts. Pausing monitoring also pauses the outbox.
+Alerts are triggered by newly observed availability. On upgrade, previously confirmed in-stock rows are treated as already notified because the old database cannot reliably distinguish past alerts from paused checks. Confirmed stock state survives restarts, and a temporary unknown result does not rearm an alert. A confirmed unavailable result rearms the next restock alert. The durable outbox makes at most three delivery attempts and expires an alert 15 minutes after its observation. Removing a monitoring target or confirming it unavailable cancels pending alerts. Pausing monitoring also pauses the outbox.
 
 A timeout after a provider accepts a message can still cause a duplicate on retry; the providers do not offer a shared exactly-once guarantee. Notification failures never alter the stock result. The app does not reserve stock or make purchases.
 
@@ -103,12 +110,12 @@ A timeout after a provider accepts a message can still cause a duplicate on retr
 ./scripts/test-native-models.sh
 ./scripts/test-native-transport.sh
 ./scripts/test-engine-lifecycle.sh
-python3 scripts/tests/test_rust_toolchain.py
-python3 scripts/tests/test_build_tools_setup.py
-python3 scripts/tests/test_app_version.py
+python3 -B -m unittest discover -s scripts/tests
 ```
 
-The native build preserves the existing monitoring database. Xcode build, 57 Rust tests, native model/localization tests, private-pipe transport tests, notification draft tests, automatic-recovery lifecycle tests, and bundle signature verification pass. Manual refresh tests cover one-shot checks while paused, advancing an automatic schedule, duplicate requests, cancellation, cooldowns, and 30-second validation. Notification tests cover testing before saving, blank-field fallback, provider isolation, and preserving saved credentials after failures. A prior live check completed all 16 targets without a TCP listener or session file; Quit released the engine's data lock. Transport tests also verify that abrupt parent exit closes the child's input and ends the engine. Startup-conflict tests check that a second instance reports the held database lock without replacing it, and recovers when the conflict clears. Version checks cover incremental engine-version changes, inherited Xcode metadata, explicit overrides, and refusal to package a mismatched helper. The local build uses Apple Development signing for both the app and helper. Developer ID notarization and real Pushover/Bark delivery require the release credentials and notification keys respectively.
+Run the checks above before release. They use temporary databases, mock providers and isolated helper processes. Verify delivery separately with your own credentials. A notification already in flight may finish after pausing or removing a target.
+
+Once a month and before each release, run `./scripts/check-upstream.sh` to compare the pinned upstream commit with its default branch. Review changes to regional catalogues, request pacing, response parsing and licensing before updating the revision and lockfile. Re-run the checks and a representative live pickup check after updating.
 
 The standalone diagnostic web service can still be run manually, separately from the native app:
 
@@ -126,7 +133,7 @@ Use a **Developer ID Application** identity from an Apple Developer Program acco
 SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build-app.sh
 ```
 
-The helper is signed before the containing app, with hardened runtime and a secure timestamp. Building does not submit software to Apple.
+The helper is signed before the containing app, with hardened runtime and a secure timestamp. The notarization script checks these properties and matching team IDs before uploading. Building does not submit software to Apple.
 
 Set the app's release version in Xcode's **Version** field (`MARKETING_VERSION`). The helper build passes that value to Rust, and changing it recompiles the engine with the matching version. You do not need to update `Cargo.toml` when changing the Xcode app version; its package version is the fallback for standalone Cargo builds. The packaging script inherits Xcode's version and build number by default. Explicit `APP_VERSION` and `BUILD_NUMBER` values override them; `APP_VERSION` updates both the app and its engine. Native-architecture builds verify the helper's reported version before packaging, and the app retains its startup check for mismatched bundles.
 

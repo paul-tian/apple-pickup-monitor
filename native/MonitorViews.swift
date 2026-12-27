@@ -416,7 +416,9 @@ struct MonitorContentView: View {
                     Text(L10n.text(model.engineStatus)).foregroundStyle(.secondary)
                 } else if model.resumingMonitoring {
                     Image(systemName: "clock").foregroundStyle(.secondary)
-                    Text(L10n.text("Resuming monitoring at the next allowed request slot…")).foregroundStyle(.secondary)
+                    let remaining = max(0, Int(ceil((model.backendResumeAt ?? context.date).timeIntervalSince(context.date))))
+                    Text(remaining > 0 ? L10n.format("Monitoring resumes in %d seconds.", remaining) : L10n.text("Resuming monitoring…"))
+                        .monospacedDigit().foregroundStyle(.secondary)
                 } else if monitoringRequested, let progress = model.state.progress {
                     ProgressView(value: Double(progress.completedStores), total: Double(max(progress.totalStores, 1)))
                         .frame(width: 80)

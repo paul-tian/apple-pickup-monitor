@@ -146,6 +146,14 @@ impl Database {
                 tx.execute(statement, []).map_err(|e| e.to_string())?;
             }
         }
+        // Existing confirmed stock was already processed by the old outbox.
+        if !has_column(&tx, "targets", "alert_queued")? {
+            tx.execute_batch(
+                "ALTER TABLE targets ADD COLUMN alert_queued INTEGER NOT NULL DEFAULT 0;
+                UPDATE targets SET alert_queued=1 WHERE confirmed='in_stock';",
+            )
+            .map_err(|e| e.to_string())?;
+        }
         cleanup_deliveries(&tx, now_ms())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Self {
@@ -226,15 +234,15 @@ impl Database {
                 continue;
             }
             let key = state.target.key().to_string();
-            let previous: Option<(Option<String>, i64, i64)> = tx
+            let previous: Option<(bool, i64, i64)> = tx
                 .query_row(
-                    "SELECT confirmed,added_at,last_observed_at FROM targets WHERE key=?",
+                    "SELECT alert_queued,added_at,last_observed_at FROM targets WHERE key=?",
                     [&key],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let Some((previous, added_at, last_observed_at)) = previous else {
+            let Some((mut queued, added_at, last_observed_at)) = previous else {
                 continue;
             };
             let checked_sql = sql_time(checked_at);
@@ -252,8 +260,10 @@ impl Database {
                 Availability::Unknown(_) => continue,
             };
             if confirmed == "out_of_stock" {
+                queued = false;
                 cancel_target_deliveries(&tx, &key, "Pickup became unavailable before delivery")?;
-            } else if previous.as_deref() != Some("in_stock") {
+            } else if !queued && (prefs.pushover_enabled || prefs.bark_enabled) {
+                queued = true;
                 let (title, message) =
                     stock_notification(&state.target, &prefs.notification_language);
                 let region = region_by_locale(&state.target.locale).ok_or_else(|| {
@@ -285,8 +295,8 @@ impl Database {
                 }
             }
             tx.execute(
-                "UPDATE targets SET confirmed=? WHERE key=?",
-                params![confirmed, key],
+                "UPDATE targets SET confirmed=?,alert_queued=? WHERE key=?",
+                params![confirmed, queued, key],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -314,9 +324,12 @@ impl Database {
         )?;
         cleanup_deliveries(&conn, now_ms())
     }
+    pub fn maintain_history(&self) -> Result<()> {
+        let conn = self.connection.lock().map_err(|_| "Database lock failed")?;
+        cleanup_deliveries(&conn, now_ms())
+    }
     pub fn history(&self) -> Result<Vec<Delivery>> {
         let conn = self.connection.lock().map_err(|_| "Database lock failed")?;
-        cleanup_deliveries(&conn, now_ms())?;
         let mut stmt = conn.prepare("SELECT id,created_at,title,message,channel,status,error,attempts,url,target_key FROM deliveries ORDER BY id DESC LIMIT 50").map_err(|e| e.to_string())?;
         stmt.query_map([], delivery_row)
             .map_err(|e| e.to_string())?
@@ -326,7 +339,6 @@ impl Database {
     pub fn next_delivery(&self) -> Result<Option<Delivery>> {
         let conn = self.connection.lock().map_err(|_| "Database lock failed")?;
         let now = now_ms();
-        cleanup_deliveries(&conn, now)?;
         conn.query_row("SELECT id,created_at,title,message,channel,status,error,attempts,url,target_key FROM deliveries
             WHERE status IN ('pending','retrying') AND due<=? AND created_at<=? AND expires>? ORDER BY id LIMIT 1",
             params![sql_time(now),sql_time(now),sql_time(now)], delivery_row).optional().map_err(|e| e.to_string())
@@ -533,6 +545,24 @@ mod tests {
         let db = Database::open(Path::new(":memory:")).unwrap();
         db.save_targets(&[target()]).unwrap();
         db
+    }
+    #[test]
+    fn legacy_confirmed_stock_does_not_duplicate_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = Database::open(&path).unwrap();
+        db.save_targets(&[target()]).unwrap();
+        db.connection.lock().unwrap().execute_batch("UPDATE targets SET confirmed='in_stock'; ALTER TABLE targets DROP COLUMN alert_queued;").unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        db.observe(&[observation(Availability::InStock)], &prefs())
+            .unwrap();
+        assert!(db.history().unwrap().is_empty());
+        db.observe(&[observation(Availability::OutOfStock)], &prefs())
+            .unwrap();
+        db.observe(&[observation(Availability::InStock)], &prefs())
+            .unwrap();
+        assert_eq!(db.history().unwrap().len(), 1);
     }
     #[test]
     fn unknown_and_restart_do_not_duplicate_stock_alerts() {

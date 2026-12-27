@@ -1,6 +1,6 @@
 import Foundation
 
-struct MonitorState: Decodable {
+struct MonitorState: Decodable, Equatable {
     var version: String
     var running: Bool
     var intervalSeconds: Int
@@ -23,7 +23,7 @@ struct MonitorState: Decodable {
         targets: [], notifications: [], settings: .empty, progress: nil, nextAllowedStartAt: nil)
 }
 
-struct WatchRow: Decodable, Identifiable {
+struct WatchRow: Decodable, Identifiable, Equatable {
     var id: String { key }
     let key: String
     let target: WatchTarget
@@ -34,7 +34,7 @@ struct WatchRow: Decodable, Identifiable {
     let consecutiveFailures: Int
 }
 
-struct WatchTarget: Decodable {
+struct WatchTarget: Decodable, Equatable {
     let locale: String
     let storeNumber: String
     let storeTitle: String
@@ -42,7 +42,7 @@ struct WatchTarget: Decodable {
     let productName: String
 }
 
-struct Availability: Decodable {
+struct Availability: Decodable, Equatable {
     let kind: String
     let reason: String?
     var isAvailable: Bool { kind == "in_stock" }
@@ -61,7 +61,7 @@ struct Availability: Decodable {
     }
 }
 
-struct RoundProgress: Decodable {
+struct RoundProgress: Decodable, Equatable {
     let completedStores: Int
     let totalStores: Int
     let activeLocation: String?
@@ -70,16 +70,17 @@ struct RoundProgress: Decodable {
     let waitUntil: Double?
 }
 
-struct NotificationSettings: Decodable {
+struct NotificationSettings: Decodable, Equatable {
     var pushoverEnabled: Bool
     var barkEnabled: Bool
     var pushoverConfigured: Bool
     var barkConfigured: Bool
+    var credentialsUnread: Bool? = nil
     static let empty = NotificationSettings(pushoverEnabled: false, barkEnabled: false,
         pushoverConfigured: false, barkConfigured: false)
 }
 
-struct NotificationRecord: Decodable, Identifiable {
+struct NotificationRecord: Decodable, Identifiable, Equatable {
     let id: Int
     let createdAt: Double
     let title: String
@@ -89,7 +90,7 @@ struct NotificationRecord: Decodable, Identifiable {
     let error: String?
 }
 
-struct CatalogPayload: Decodable {
+struct CatalogPayload: Decodable, Equatable {
     var locale: String? = nil
     var stores: [StoreItem]
     var products: [ProductItem]
@@ -99,7 +100,7 @@ struct CatalogPayload: Decodable {
     static let empty = CatalogPayload(stores: [], products: [])
 }
 
-struct RegionItem: Decodable, Identifiable {
+struct RegionItem: Decodable, Identifiable, Equatable {
     var id: String { locale }
     let locale: String
     let title: String
@@ -107,7 +108,7 @@ struct RegionItem: Decodable, Identifiable {
     var displayName: String { L10n.regionName(locale) }
 }
 
-struct RegionsPayload: Decodable { let regions: [RegionItem] }
+struct RegionsPayload: Decodable, Equatable { let regions: [RegionItem] }
 
 struct StoreItem: Decodable, Identifiable, Hashable {
     var id: String { number }
@@ -132,4 +133,4 @@ struct ProductItem: Decodable, Identifiable, Hashable {
     }
 }
 
-struct APIAcknowledgement: Decodable { let ok: Bool }
+struct APIAcknowledgement: Decodable, Equatable { let ok: Bool }

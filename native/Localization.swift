@@ -23,6 +23,24 @@ enum L10n {
 
     static func text(_ key: String, language: String? = nil) -> String {
         let code = resolvedLanguage(language)
+        if code == "zh-Hans" {
+            for (prefix, template) in [
+                ("Could not read notification credentials from Keychain (macOS error ", "Could not read Keychain credentials (macOS error %@)."),
+                ("Could not save notification credentials to Keychain (macOS error ", "Could not save Keychain credentials (macOS error %@).")
+            ] where key.hasPrefix(prefix) && key.hasSuffix(").") {
+                let number = String(key.dropFirst(prefix.count).dropLast(2))
+                return format(template, number, language: code)
+            }
+            for provider in ["Pushover", "Bark"] {
+                for (prefix, template) in [(" rejected the notification (HTTP ", "%@ rejected the notification (HTTP %@)."),
+                                           (" could not confirm delivery (HTTP ", "%@ could not confirm delivery (HTTP %@).")] {
+                    let start = provider + prefix
+                    if key.hasPrefix(start), let status = key.dropFirst(start.count).split(separator: ")").first {
+                        return format(template, provider, String(status), language: code)
+                    }
+                }
+            }
+        }
         let english = bundle(for: "en")?.localizedString(forKey: key, value: key, table: nil) ?? key
         return bundle(for: code)?.localizedString(forKey: key, value: english, table: nil) ?? english
     }
@@ -49,8 +67,12 @@ enum L10n {
         }
     }
 
+    private static let bundles = Dictionary(uniqueKeysWithValues: supportedLanguages.compactMap { code -> (String, Bundle)? in
+        guard let path = Bundle.main.path(forResource: code, ofType: "lproj"), let resource = Bundle(path: path) else { return nil }
+        return (code, resource)
+    })
+
     private static func bundle(for language: String) -> Bundle? {
-        guard let path = Bundle.main.path(forResource: language, ofType: "lproj") else { return nil }
-        return Bundle(path: path)
+        bundles[language]
     }
 }
