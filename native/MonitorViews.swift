@@ -342,26 +342,8 @@ struct MonitorContentView: View {
         ScrollView {
             LazyVStack(spacing: 10) {
                 ForEach(model.state.targets.productGroups) { group in
-                    NativePanel {
-                        HStack(spacing: 10) {
-                            Text(group.name).fontWeight(.semibold).lineLimit(2)
-                            Text(group.id.partNumber + " · " + L10n.regionName(group.id.locale, language: uiLanguage))
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Text(L10n.format("%d of %d available", group.availableCount, group.rows.count))
-                                .font(.callout).monospacedDigit()
-                                .foregroundColor(group.availableCount > 0 ? .green : .secondary)
-                            Button(role: .destructive) { pendingGroup = group } label: {
-                                Label(L10n.text("Remove group"), systemImage: "trash")
-                            }
-                            .controlSize(.small).disabled(model.isBusy || !model.isReady)
-                        }
-                    } content: {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 8)], spacing: 8) {
-                            ForEach(group.rows) { row in
-                                StoreResult(row: row, name: storeName(row.target))
-                            }
-                        }
+                    ProductGroupPanel(group: group, storeName: storeName) {
+                        pendingGroup = group
                     }
                 }
             }.padding(1)
@@ -579,6 +561,61 @@ struct MonitorContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.2)))
+    }
+}
+
+private struct ProductGroupPanel: View {
+    @EnvironmentObject private var model: MonitorModel
+    @AppStorage("uiLanguage") private var uiLanguage = "system"
+    @AppStorage private var expanded: Bool
+    let group: ProductGroup
+    let storeName: (WatchTarget) -> String
+    let remove: () -> Void
+
+    init(group: ProductGroup, storeName: @escaping (WatchTarget) -> String, remove: @escaping () -> Void) {
+        self.group = group
+        self.storeName = storeName
+        self.remove = remove
+        _expanded = AppStorage(wrappedValue: true, "native.groupExpanded.\(group.id.locale).\(group.id.partNumber)")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .frame(width: 12).foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text(group.name).fontWeight(.semibold).lineLimit(2)
+                        Text(group.id.partNumber + " · " + L10n.regionName(group.id.locale, language: uiLanguage))
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(L10n.format("%d of %d available", group.availableCount, group.rows.count))
+                            .font(.callout).monospacedDigit().fixedSize()
+                            .foregroundColor(group.availableCount > 0 ? .green : .secondary)
+                    }.padding(.vertical, 10).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(L10n.text(expanded ? "Expanded" : "Collapsed"))
+                Button(role: .destructive, action: remove) {
+                    Label(L10n.text("Remove group"), systemImage: "trash")
+                }
+                .controlSize(.small).disabled(model.isBusy || !model.isReady)
+            }.padding(.horizontal, 12)
+            if expanded {
+                Divider()
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 8)], spacing: 8) {
+                    ForEach(group.rows) { row in
+                        StoreResult(row: row, name: storeName(row.target))
+                    }
+                }.padding(12)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1)))
     }
 }
 
