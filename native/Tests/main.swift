@@ -55,6 +55,28 @@ do {
     try expect(!manual.running && manual.refreshingStock == true && manual.nextManualCheckAt == 1792946819646 && manual.progress != nil,
                "A paused one-time refresh must preserve progress and cooldown without reporting automatic monitoring")
 
+    func result(_ locale: String, _ sku: String, _ store: String, _ available: Bool, _ time: Double) -> WatchRow {
+        WatchRow(key: [locale, store, sku].joined(separator: "|"),
+                 target: WatchTarget(locale: locale, storeNumber: store, storeTitle: store, partNumber: sku, productName: "Same name"),
+                 availability: Availability(kind: available ? "in_stock" : "out_of_stock", reason: nil),
+                 lastCheckedMs: time, availabilityDetail: "", checkPhase: nil, consecutiveFailures: 0)
+    }
+    let rows = [result("en_AU", "A", "1", false, 1000), result("en_AU", "B", "2", false, 2000),
+                result("en_US", "B", "2", false, 3000), result("en_AU", "B", "3", true, 4000)]
+    let groups = rows.productGroups
+    try expect(groups.count == 3 && groups[0].rows == [rows[3], rows[1]], "Grouping must isolate regions and put available stores first")
+    try expect(groups[1].rows == [rows[0]] && groups[2].rows == [rows[2]], "Unaffected groups lost their original order")
+    try expect(rows.availableFirst == [rows[3], rows[0], rows[1], rows[2]], "Table lost stable availability order")
+    var round = state
+    round.targets = rows
+    round.healthy = false
+    round.nextCheckAt = 34000
+    try expect(round.completedRoundTime == Date(timeIntervalSince1970: 4), "Last round must use the latest response")
+    round.progress = manual.progress
+    try expect(round.completedRoundTime == nil, "Partial results must not advance the last round")
+    try expect(L10n.format("%d of %d available", 2, 7, language: "zh-Hans") == "2 / 7 家门店有货", "Chinese group summary failed")
+    try expect(L10n.format("Stop monitoring %@ at all %d stores in %@?", "Mac", 7, "澳大利亚", language: "zh-Hans").contains("7 家门店"), "Chinese removal scope missing")
+
     let labels: [(String, String?, String)] = [
         ("in_stock", nil, "Available"), ("out_of_stock", nil, "Unavailable"),
         ("unknown", "pickup_not_open", "Pickup not open"),

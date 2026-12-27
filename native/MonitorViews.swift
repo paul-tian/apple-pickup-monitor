@@ -10,6 +10,8 @@ struct MonitorContentView: View {
     @State private var capacities = Set<String>()
     @State private var colors = Set<String>()
     @State private var parts = Set<String>()
+    @AppStorage("native.groupByProduct") private var groupByProduct = true
+    @State private var pendingGroup: ProductGroup?
     @State private var selectedRows = Set<String>()
     @AppStorage("native.addTargetsExpanded") private var addTargetsExpanded = true
     @AppStorage("native.settingsExpanded") private var settingsExpanded = false
@@ -65,7 +67,11 @@ struct MonitorContentView: View {
             addPanel
             settingsPanel
             summary
-            watchTable
+            if groupByProduct && !model.state.targets.isEmpty {
+                groupedResults
+            } else {
+                watchTable
+            }
             if !settingsExpanded { activityPanel }
             footer
         }
@@ -74,6 +80,19 @@ struct MonitorContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.locale, L10n.locale(for: uiLanguage))
         .onAppear { loadSettingsIfReady() }
+        .onChange(of: groupByProduct) { selectedRows.removeAll() }
+        .alert(L10n.text("Remove this group?"), isPresented: Binding(
+            get: { pendingGroup != nil }, set: { if !$0 { pendingGroup = nil } }
+        ), presenting: pendingGroup) { group in
+            Button(L10n.text("Cancel"), role: .cancel) {}
+            Button(L10n.text("Remove group"), role: .destructive) {
+                let keys = group.rows.map(\.key)
+                Task { await model.removeTargets(keys: keys) }
+            }
+        } message: { group in
+            Text(L10n.format("Stop monitoring %@ at all %d stores in %@?", group.name, group.rows.count,
+                             L10n.regionName(group.id.locale, language: uiLanguage)))
+        }
         .onChange(of: model.isReady) { _, ready in
             if ready { loadSettingsIfReady() }
         }
@@ -98,8 +117,7 @@ struct MonitorContentView: View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text("Apple Pickup Monitor")).font(.system(size: 23, weight: .semibold))
-                Text(L10n.text("Monitor Apple Store pickup availability. Get notified when a product is available for pickup."))
-                    .font(.subheadline).foregroundStyle(.secondary)
+                scheduleSummary
             }
             Spacer()
             HStack(spacing: 6) {
@@ -305,19 +323,54 @@ struct MonitorContentView: View {
             SummaryBadge(title: "Unavailable", count: unavailableCount, color: .secondary)
             if unknownCount > 0 { SummaryBadge(title: "Unconfirmed", count: unknownCount, color: .orange) }
             Spacer()
-            if !selectedRows.isEmpty {
+            if !groupByProduct && !selectedRows.isEmpty {
                 Button(role: .destructive) {
                     let keys = Array(selectedRows)
                     Task { await model.removeTargets(keys: keys); selectedRows.removeAll() }
                 } label: { Label(L10n.format("Remove %d selected", selectedRows.count), systemImage: "trash") }
                     .disabled(model.isBusy || !model.isReady)
             }
+            Picker(L10n.text("Results view"), selection: $groupByProduct) {
+                Text(L10n.text("Grouped")).tag(true)
+                Text(L10n.text("Table")).tag(false)
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 164)
         }
+    }
+
+    private var groupedResults: some View {
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                ForEach(model.state.targets.productGroups) { group in
+                    NativePanel {
+                        HStack(spacing: 10) {
+                            Text(group.name).fontWeight(.semibold).lineLimit(2)
+                            Text(group.id.partNumber + " · " + L10n.regionName(group.id.locale, language: uiLanguage))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text(L10n.format("%d of %d available", group.availableCount, group.rows.count))
+                                .font(.callout).monospacedDigit()
+                                .foregroundColor(group.availableCount > 0 ? .green : .secondary)
+                            Button(role: .destructive) { pendingGroup = group } label: {
+                                Label(L10n.text("Remove group"), systemImage: "trash")
+                            }
+                            .controlSize(.small).disabled(model.isBusy || !model.isReady)
+                        }
+                    } content: {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 8)], spacing: 8) {
+                            ForEach(group.rows) { row in
+                                StoreResult(row: row, name: storeName(row.target))
+                            }
+                        }
+                    }
+                }
+            }.padding(1)
+        }.frame(minHeight: 150, maxHeight: .infinity)
     }
 
     private var watchTable: some View {
         ZStack {
-            Table(model.state.targets, selection: $selectedRows) {
+            Table(model.state.targets.availableFirst, selection: $selectedRows) {
                 TableColumn(L10n.text("Status")) { row in NativeStatusBadge(row: row) }.width(min: 105, ideal: 110, max: 120)
                 TableColumn(L10n.text("Apple Store")) { row in
                     VStack(alignment: .leading, spacing: 3) {
@@ -404,6 +457,36 @@ struct MonitorContentView: View {
         }
     }
 
+    private var scheduleSummary: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 10) {
+                let time = model.lastRoundTime?.formatted(date: .omitted, time: .standard) ?? "—"
+                Text(L10n.format("Last round %@", time))
+                    .help(L10n.text("Time of the last response in the completed round."))
+                if model.isReady {
+                    if model.resumingMonitoring {
+                        let seconds = max(0, Int(ceil((model.backendResumeAt ?? context.date).timeIntervalSince(context.date))))
+                        Text(L10n.format("Resumes in %ds", seconds))
+                    } else if model.isCheckingStock {
+                        Text(L10n.text("Checking stock…"))
+                    } else if model.state.running {
+                        Text(nextCheckText(now: context.date))
+                    } else {
+                        Text(L10n.text("No check scheduled"))
+                    }
+                    if let wait = model.state.progress?.waitUntil, wait > context.date.timeIntervalSince1970 * 1000 {
+                        Text(L10n.format("Next request slot in %ds", Int(ceil(wait / 1000 - context.date.timeIntervalSince1970))))
+                            .foregroundStyle(.orange)
+                    } else if model.resumingMonitoring || (model.state.running && model.state.paced && model.state.nextCheckAt != nil) {
+                        Label(L10n.text("Request cooldown"), systemImage: "hourglass").foregroundStyle(.orange)
+                    } else if !monitoringRequested, let until = model.state.nextManualCheckAt, until > context.date.timeIntervalSince1970 * 1000 {
+                        Text(L10n.format("Refresh in %ds", Int(ceil(until / 1000 - context.date.timeIntervalSince1970))))
+                    }
+                }
+            }.font(.subheadline).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+
     private var footer: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: 9) {
@@ -429,8 +512,7 @@ struct MonitorContentView: View {
                     Text(L10n.text("Refreshing stock…")).foregroundStyle(.secondary)
                 } else if model.state.running {
                     Image(systemName: "clock").foregroundStyle(.secondary)
-                    Text(nextCheckText(now: context.date)).monospacedDigit()
-                    if model.state.paced { Text(L10n.text("Respecting Apple's request limits")).foregroundStyle(.secondary) }
+                    Text(L10n.format("Monitoring %d targets", model.state.targets.count)).foregroundStyle(.secondary)
                 } else {
                     Image(systemName: "pause.circle").foregroundStyle(.secondary)
                     Text(L10n.text("Monitoring paused")).foregroundStyle(.secondary)
@@ -497,6 +579,52 @@ struct MonitorContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.2)))
+    }
+}
+
+private struct StoreResult: View {
+    @EnvironmentObject private var model: MonitorModel
+    @State private var showingDetail = false
+    let row: WatchRow
+    let name: String
+
+    var body: some View {
+        Button { showingDetail = true } label: {
+            HStack(spacing: 6) {
+                Text(name).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+                NativeStatusBadge(row: row)
+            }
+            .padding(8)
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(name + " · " + localizedAvailabilityDetail(row))
+        .popover(isPresented: $showingDetail) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(name).font(.headline)
+                    Spacer()
+                    Text(row.target.storeNumber).foregroundStyle(.secondary)
+                }
+                Text(row.target.productName).font(.callout)
+                NativeStatusBadge(row: row)
+                Text(localizedAvailabilityDetail(row)).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text(L10n.text("Last checked"))
+                    Spacer()
+                    if let ms = row.lastCheckedMs {
+                        Text(Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .standard))
+                    } else { Text("—") }
+                }.font(.caption).foregroundStyle(.secondary)
+                Divider()
+                Button(L10n.text("Remove this monitoring target"), role: .destructive) {
+                    showingDetail = false
+                    Task { await model.removeTargets(keys: [row.key]) }
+                }.disabled(model.isBusy || !model.isReady)
+            }.padding(16).frame(width: 320)
+        }
     }
 }
 

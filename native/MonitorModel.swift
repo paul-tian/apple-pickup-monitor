@@ -5,7 +5,17 @@ import Combine
 @MainActor
 final class MonitorModel: ObservableObject {
     static let shared = MonitorModel()
-    @Published var state = MonitorState.empty
+    @Published private(set) var lastRoundTime: Date?
+    @Published var state = MonitorState.empty {
+        didSet {
+            if state.targets.isEmpty || state.healthy == nil {
+                lastRoundTime = nil
+            } else if let completed = state.completedRoundTime,
+                      completed > (lastRoundTime ?? .distantPast) {
+                lastRoundTime = completed
+            }
+        }
+    }
     @Published var catalog = CatalogPayload.empty
     @Published var regions: [RegionItem] = []
     @Published var selectedRegion = UserDefaults.standard.string(forKey: "selectedRegion") ?? "en_AU"

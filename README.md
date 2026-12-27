@@ -10,6 +10,12 @@ Only one running copy can use the same monitoring database. Before running a new
 
 The native app communicates with its engine through private parent/child pipes. It does not start a TCP web server, discover a server through a session file, or require a connection/reconnection action. A fresh app launch starts paused. If the engine exits unexpectedly while the app remains open, the app attempts automatic recovery with bounded retry delays and resumes the requested monitoring state while respecting request cooldowns. If recovery cannot finish, the app reports the failure. The engine stops when its app-owned input closes, including when the app exits unexpectedly.
 
+## Monitoring results
+
+Switch between **Grouped** (default) and **Table** above the results. The app remembers the view on this Mac. Each group covers one storefront and part number. Groups and stores with confirmed availability appear first, preserving insertion order within each tier. Click a store to see its status, last check and removal action. Removing a group asks for confirmation and affects only the listed configuration in that storefront. Table view retains multi-selection and batch removal.
+
+The header shows the latest response time from the last completed round observed by the app, the next scheduled check and any reported request pacing or cooldown. A dash means no completed round has been observed yet.
+
 ## Current scope
 
 - The 25 storefront regions supported by the pinned upstream core; iPhone, iPad, Mac and Apple Watch products from each region's catalogue.

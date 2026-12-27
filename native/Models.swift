@@ -134,3 +134,46 @@ struct ProductItem: Decodable, Identifiable, Hashable {
 }
 
 struct APIAcknowledgement: Decodable, Equatable { let ok: Bool }
+
+struct ProductGroup: Identifiable {
+    struct ID: Hashable {
+        let locale: String
+        let partNumber: String
+    }
+    let id: ID
+    let name: String
+    let rows: [WatchRow]
+    var availableCount: Int { rows.filter { $0.availability.isAvailable }.count }
+}
+
+extension Array where Element == WatchRow {
+    // Partition without changing the insertion order inside either tier.
+    var availableFirst: [WatchRow] {
+        filter { $0.availability.isAvailable } + filter { !$0.availability.isAvailable }
+    }
+
+    var productGroups: [ProductGroup] {
+        var order: [ProductGroup.ID] = []
+        var buckets: [ProductGroup.ID: [WatchRow]] = [:]
+        for row in self {
+            let id = ProductGroup.ID(locale: row.target.locale, partNumber: row.target.partNumber)
+            if buckets[id] == nil { order.append(id) }
+            buckets[id, default: []].append(row)
+        }
+        let groups = order.compactMap { id -> ProductGroup? in
+            guard let rows = buckets[id], let first = rows.first else { return nil }
+            return ProductGroup(id: id, name: first.target.productName, rows: rows.availableFirst)
+        }
+        return groups.filter { $0.availableCount > 0 } + groups.filter { $0.availableCount == 0 }
+    }
+}
+
+extension MonitorState {
+    // The engine publishes response times, not the exact cycle-end timestamp.
+    var completedRoundTime: Date? {
+        guard healthy != nil, progress == nil, refreshingStock != true,
+              !running || nextCheckAt != nil,
+              let latest = targets.compactMap(\.lastCheckedMs).max() else { return nil }
+        return Date(timeIntervalSince1970: latest / 1000)
+    }
+}
