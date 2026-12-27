@@ -237,3 +237,5 @@
 "No check scheduled" = "暂无检查计划";
 "Request cooldown" = "请求冷却中";
 "Refresh in %ds" = "%d 秒后可刷新";
+"Expand all" = "全部展开";
+"Collapse all" = "全部折叠";

@@ -11,6 +11,7 @@ struct MonitorContentView: View {
     @State private var colors = Set<String>()
     @State private var parts = Set<String>()
     @AppStorage("native.groupByProduct") private var groupByProduct = true
+    @State private var collapsedGroups = Set<ProductGroup.ID>()
     @State private var pendingGroup: ProductGroup?
     @State private var selectedRows = Set<String>()
     @AppStorage("native.addTargetsExpanded") private var addTargetsExpanded = true
@@ -80,6 +81,9 @@ struct MonitorContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.locale, L10n.locale(for: uiLanguage))
         .onAppear { loadSettingsIfReady() }
+        .onChange(of: Set(model.state.targets.productGroups.map(\.id)), initial: true) { _, ids in
+            collapsedGroups = ids.filter { UserDefaults.standard.object(forKey: $0.expansionKey) as? Bool == false }
+        }
         .onChange(of: groupByProduct) { selectedRows.removeAll() }
         .alert(L10n.text("Remove this group?"), isPresented: Binding(
             get: { pendingGroup != nil }, set: { if !$0 { pendingGroup = nil } }
@@ -330,6 +334,16 @@ struct MonitorContentView: View {
                 } label: { Label(L10n.format("Remove %d selected", selectedRows.count), systemImage: "trash") }
                     .disabled(model.isBusy || !model.isReady)
             }
+            if groupByProduct && !model.state.targets.isEmpty {
+                let ids = Set(model.state.targets.productGroups.map(\.id))
+                let expandAll = ids.isSubset(of: collapsedGroups)
+                Button {
+                    setExpanded(expandAll, for: ids)
+                } label: {
+                    Label(L10n.text(expandAll ? "Expand all" : "Collapse all"),
+                          systemImage: expandAll ? "chevron.down" : "chevron.up")
+                }
+            }
             Picker(L10n.text("Results view"), selection: $groupByProduct) {
                 Text(L10n.text("Grouped")).tag(true)
                 Text(L10n.text("Table")).tag(false)
@@ -338,11 +352,24 @@ struct MonitorContentView: View {
         }
     }
 
+    private func setExpanded(_ expanded: Bool, for ids: Set<ProductGroup.ID>) {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            if expanded { collapsedGroups.subtract(ids) }
+            else { collapsedGroups.formUnion(ids) }
+        }
+        for id in ids {
+            UserDefaults.standard.set(expanded, forKey: id.expansionKey)
+        }
+    }
+
     private var groupedResults: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
                 ForEach(model.state.targets.productGroups) { group in
-                    ProductGroupPanel(group: group, storeName: storeName) {
+                    ProductGroupPanel(expanded: Binding(
+                        get: { !collapsedGroups.contains(group.id) },
+                        set: { setExpanded($0, for: [group.id]) }
+                    ), group: group, storeName: storeName) {
                         pendingGroup = group
                     }
                 }
@@ -564,26 +591,23 @@ struct MonitorContentView: View {
     }
 }
 
+private extension ProductGroup.ID {
+    var expansionKey: String { "native.groupExpanded.\(locale).\(partNumber)" }
+}
+
 private struct ProductGroupPanel: View {
     @EnvironmentObject private var model: MonitorModel
     @AppStorage("uiLanguage") private var uiLanguage = "system"
-    @AppStorage private var expanded: Bool
+    @Binding var expanded: Bool
     let group: ProductGroup
     let storeName: (WatchTarget) -> String
     let remove: () -> Void
-
-    init(group: ProductGroup, storeName: @escaping (WatchTarget) -> String, remove: @escaping () -> Void) {
-        self.group = group
-        self.storeName = storeName
-        self.remove = remove
-        _expanded = AppStorage(wrappedValue: true, "native.groupExpanded.\(group.id.locale).\(group.id.partNumber)")
-    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    expanded.toggle()
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
